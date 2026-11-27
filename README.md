@@ -7,6 +7,19 @@ It runs on TE's own amp engine. On an amp sound, T1 switches that sound over to 
 - For OS 1.7.3 (`1.7.3+0`) with open-field. Tried on base 42 and base 43 (open-field 0.24 and 0.25).
 - One file, `guitar.pack`, version 3: 56,751 bytes, about 44 KB of the room for packs.
 
+## Pictures
+
+The unit's screen with guitar 3 (taken in an emulator running the unit's own firmware and pictures).
+
+| | |
+| --- | --- |
+| ![TE's amp page with the GUITAR pill over T1](docs/shots/amp-page-guitar-pill.png) | ![guitar's page: BODY, SQUEEZE, TONE, SPACE](docs/shots/guitar-page.png) |
+| TE's amp page: the blue GUITAR pill over T1 switches the sound over. | guitar's page, playing: BODY, TONE, SQUEEZE, SPACE. |
+| ![the same page with shift: MODEL, AIR, WARM, MODE](docs/shots/guitar-page-shift.png) | ![the second page: TRIM, the tuner, the presets](docs/shots/second-page.png) |
+| With shift: MODEL, AIR, WARM, MODE. | The second page: TRIM and INPUT, the tuner, the presets, LOW CUT, QUACK. |
+| ![the presets: one a detent](docs/shots/second-page-presets.png) | ![NO INPUT, with no cable in](docs/shots/no-input.png) |
+| The orange knob loads the presets, one a detent. | NO INPUT, with no cable in. |
+
 ## Install
 
 With the open-field install page: tick **guitar** in the list of packs and send it to your OP-1.
