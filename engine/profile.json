@@ -1,0 +1,38 @@
+{
+ "schema": 2,
+ "id": "op1f-1.7.3-guitar",
+ "device": "OP-1 Field",
+ "firmware_version": "1.7.3+0",
+ "cpu": "bf703",
+ "about": [
+  "Where the pack guitar changes OS 1.7.3+0 of the OP-1 Field. No byte of the firmware is in this file.",
+  "One place, G1. Its sum from tools/place_sum.py on the owner's own os-1.7.3-yours.ldr (d134eb1a...)."
+ ],
+ "stock_sha256": "d134eb1ac7ad88e8370d988329cd5d7419f016005b1d269034f9cf7166fad0ec",
+ "stock_bytes": 2079016,
+ "patches": [
+  {
+   "address": "0x8d504b78",
+   "length": 8,
+   "sum": "0xb5a510c2",
+   "group": "guitar",
+   "name": "In TE's AMP path (0x8d504a80, once a block on a synth sound of TE's amp engine): the load of the synth's first voice word into P1, the first step of the call of that voice's render on the input block."
+  }
+ ],
+ "image": [],
+ "tables": [
+  {
+   "file": "engine/guitar_table.s",
+   "part": "guitar",
+   "symbol": "op1f_boot_table",
+   "entries": [
+    {
+     "address": "0x8d504b78",
+     "form": "call",
+     "target": "_gtr_g1",
+     "does": "Loads the first voice word into P1, as TE's eight bytes did; when the synth slot that plays is one the owner switched to the guitar engine, loads the address of the pack's own voice object instead, whose render (the guitar engine) is then called on the input block."
+    }
+   ]
+  }
+ ]
+}
