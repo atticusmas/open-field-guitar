@@ -9,7 +9,7 @@
 .global op1f_art_guitar
 .type op1f_art_guitar, STT_OBJECT
 op1f_art_guitar:
-    .long 0x31545241, 2, 11835, 3
+    .long 0x31545241, 2, 11835, 6
     .ascii "guitar"
     .fill 10, 1, 0
 .global op1f_art_guitar_path

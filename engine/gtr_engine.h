@@ -43,6 +43,7 @@ static inline i32 mul31(i32 a, i32 b) {
 #else
 static inline i32 mul31(i32 a, i32 b) { return __builtin_bfin_mult_fr1x32x32(a, b); }
 #endif
+#ifdef ON_MAC
 static inline i32 sadd(i32 a, i32 b) { u32 s = (u32)a + (u32)b; i32 r = (i32)s; if ((a ^ b) >= 0 && (r ^ a) < 0) r = a < 0 ? (i32)0x80000000 : 0x7fffffff; return r; }
 static inline i32 ssub(i32 a, i32 b) { u32 s = (u32)a - (u32)b; i32 r = (i32)s; if ((a ^ b) < 0 && (r ^ a) < 0) r = a < 0 ? (i32)0x80000000 : 0x7fffffff; return r; }
 static inline i32 sshl(i32 v, int n) {                   // v << n held at full scale
@@ -50,6 +51,16 @@ static inline i32 sshl(i32 v, int n) {                   // v << n held at full 
     i32 lim = 0x7fffffff >> n;
     return v > lim ? 0x7fffffff : v < -lim - 1 ? (i32)0x80000000 : (i32)((u32)v << n);
 }
+static inline i32 sabs(i32 a) { return a < 0 ? (a == (i32)0x80000000 ? 0x7fffffff : -a) : a; }
+#else
+// The processor's own saturating forms (guitar 4): one instruction each where the C above takes five to eight and two
+// branches, the same results for every input and every count -31..31 (the engine's are -30..15). engine/test/sat_equiv.cpp holds
+// them to the C in the Blackfin simulator, engine/test/sim_engine.cpp the whole render to the Mac build bit for bit.
+static inline i32 sadd(i32 a, i32 b) { return __builtin_bfin_add_fr1x32(a, b); }        // R = R + R (S)
+static inline i32 ssub(i32 a, i32 b) { return __builtin_bfin_sub_fr1x32(a, b); }        // R = R - R (S)
+static inline i32 sshl(i32 v, int n) { return __builtin_bfin_shl_fr1x32(v, (short)n); } // R = ASHIFT R BY R.L (S)
+static inline i32 sabs(i32 a) { return __builtin_bfin_abs_fr1x32(a); }                   // R = ABS R
+#endif
 static inline int top_bit(u32 v) { int n = 0; if (v >> 16) { v >>= 16; n += 16; } if (v >> 8) { v >>= 8; n += 8; } if (v >> 4) { v >>= 4; n += 4; } if (v >> 2) { v >>= 2; n += 2; } if (v >> 1) n += 1; return n; }
 static inline i32 lg2(u32 v) {                            // log2 of v (v > 0) in Q16; 0 gives -40 octaves
     if (!v) return -40 * 65536;
@@ -70,6 +81,9 @@ static inline Gain ex2(i32 v) {
     return g;
 }
 static inline i32 gain_apply(i32 x, Gain g) { return sshl(mul31(x, g.m), g.e + 1); }
+// 0 dB (the mantissa 2^30, no shift): mul31 halves x (rounding down: (x >> 16) 2^15 + (x & 0xffff) / 2), sshl doubles it
+// back without saturating, so gain_apply gives x with its last bit cleared, for every x (guitar 5; test/unity_test.cpp checks it).
+static inline int gain_unity(Gain g) { return g.m == (1 << 30) && g.e == 0; }
 static inline i32 db_to_log2(i32 db_q16) { return mul31(db_q16, 356642102); }      // x / 6.0206: 0.16610 in Q31
 static inline i32 log2ms_to_db(i32 l) { return l * 3 + mul31(l, 22119519); }       // x 3.0103 (10 log10 2)
 static inline i32 follow(i32 y, i32 x, i32 k) { return y + mul31(x - y, k); }
@@ -200,6 +214,73 @@ static inline i32 sine_q31(u32 ph) {
     return a * 65536 + (i32)((b - a) * (i32)f);
 }
 
+// The ceiling: soft past -3 dBFS, never past -0.9 dBFS.
+static inline i32 gtr_ceiling(i32 a) {
+    i32 m = sabs(a);
+    const i32 knee = 1520301996;
+    if (m > knee) {
+        i32 n = sshl(mul31(m - knee, 1838300000), 2);
+        i32 n3 = mul31(mul31(n, n), n);
+        i32 soft = n - mul31(n3, 715827883);
+        m = knee + mul31(soft, 627181651);
+        a = a < 0 ? -m : m;
+    }
+    return a;
+}
+
+// Space, level, ceiling, out (left, right in turn), for one space mode M (0 dry or mono, 1 wide, 2 double, 3 room,
+// 4 pair; the mode tested once a block, not at every frame). The lines' places and the followers are kept in locals for
+// the block and put back after it, so a store into the output does not make the compiler read them again. The same
+// steps as guitar 4's single loop, in the same order: the same output bit for bit.
+template <int M, int U>
+static inline void gtr_out(GtrState* s, const Gain level, const i32 w31, const int space, i32* io) {
+    const i32* x = s->x; const i32* aux_l = s->aux_l; const i32* aux_r = s->aux_r;
+    i32* wide = s->wide; i32* dbl = s->dbl; i32* room = s->room;
+    u32 wide_w = s->wide_w, dbl_w = s->dbl_w, lfo1 = s->lfo1, lfo2 = s->lfo2, room_w = s->room_w;
+    i32 dbl_lp1 = s->dbl_lp1, dbl_lp2 = s->dbl_lp2, room_lpl = s->room_lpl, room_lpr = s->room_lpr;
+    const i32 k7 = M == 2 ? mul31(1503238554, w31) : 0, comp = M == 2 ? GTR_DBL_COMP[space] : 0;
+    const i32 k8 = M == 3 ? mul31(1717986918, w31) : 0;
+    for (int i = 0; i < GTR_FRAMES; ++i) {
+        i32 y = x[i], l = y, r = y;
+        if (M == 1) {                                    // wide
+            wide[wide_w & (GTR_WIDE_LEN - 1)] = aux_l[i];
+            i32 side = mul31(mul31(wide[(wide_w - 485u) & (GTR_WIDE_LEN - 1)], 1503238554), w31);
+            ++wide_w;
+            l = sadd(y, side); r = ssub(y, side);
+        } else if (M == 2) {                             // double: two voices 3-5 cents apart
+            dbl[dbl_w & (GTR_DBL_LEN - 1)] = y;
+            lfo1 += 20453u; lfo2 += 26296u;
+            i32 d1 = (573 << 16) + mul31(sine_q31(lfo1), 57 << 16);
+            i32 d2 = (750 << 16) + mul31(sine_q31(lfo2), 71 << 16);
+            const u32 p1 = (dbl_w << 16) - (u32)d1, p2 = (dbl_w << 16) - (u32)d2;   // the two reads, written out
+            const u32 j1 = p1 >> 16, j2 = p2 >> 16;
+            const i32 a1 = dbl[j1 & (GTR_DBL_LEN - 1)], b1 = dbl[(j1 + 1) & (GTR_DBL_LEN - 1)];
+            const i32 a2 = dbl[j2 & (GTR_DBL_LEN - 1)], b2 = dbl[(j2 + 1) & (GTR_DBL_LEN - 1)];
+            const i32 v1 = a1 + mul31(b1 - a1, (i32)((p1 & 0xffffu) << 15));
+            const i32 v2 = a2 + mul31(b2 - a2, (i32)((p2 & 0xffffu) << 15));
+            ++dbl_w;
+            dbl_lp1 = follow(dbl_lp1, v1, 1233756398);
+            dbl_lp2 = follow(dbl_lp2, v2, 1233756398);
+            l = mul31(sadd(y, mul31(dbl_lp1, k7)), comp);
+            r = mul31(sadd(y, mul31(dbl_lp2, k7)), comp);
+        } else if (M == 3) {                             // room: early reflections (their sums made before)
+            room[room_w & (GTR_ROOM_LEN - 1)] = y;
+            const i32 el = aux_l[i], er = aux_r[i];
+            ++room_w;
+            room_lpl = follow(room_lpl, sshl(el, 1), 1098457268);
+            room_lpr = follow(room_lpr, sshl(er, 1), 1098457268);
+            l = sadd(y, mul31(room_lpl, k8)); r = sadd(y, mul31(room_lpr, k8));
+        } else if (M == 4) {                             // pair: neck left, lower bout right
+            l = aux_l[i]; r = aux_r[i];
+        }
+        if (U) { l &= ~1; r &= ~1; } else { l = gain_apply(l, level); r = gain_apply(r, level); }   // U: the level 0 dB
+        io[2 * i] = gtr_ceiling(l); io[2 * i + 1] = gtr_ceiling(r);
+    }
+    if (M == 1) s->wide_w = wide_w;
+    if (M == 2) { s->dbl_w = dbl_w; s->lfo1 = lfo1; s->lfo2 = lfo2; s->dbl_lp1 = dbl_lp1; s->dbl_lp2 = dbl_lp2; }
+    if (M == 3) { s->room_w = room_w; s->room_lpl = room_lpl; s->room_lpr = room_lpr; }
+}
+
 // One block in place: io = 64 frames, left and right in turn (TE's input block). `t` the set taken, `lv` the values
 // read from the knob words for this block.
 static void gtr_block(GtrState* s, const GtrSet* t, const GtrLive* lv, i32* io) {
@@ -212,12 +293,13 @@ static void gtr_block(GtrState* s, const GtrSet* t, const GtrLive* lv, i32* io) 
         if (s->in_el > s->in_er + (s->in_er >> 1)) s->in_sel = 1; else if (s->in_er > s->in_el + (s->in_el >> 1)) s->in_sel = 2; else if (s->in_el > (s->in_er >> 1) && s->in_er > (s->in_el >> 1)) s->in_sel = 3;
     }
     u32 sel = t->input ? (u32)t->input : (s->in_sel ? s->in_sel : 3u);
-    for (int i = 0; i < GTR_FRAMES; ++i) {
-        i32 l = io[2 * i], r = io[2 * i + 1];
-        x[i] = sel == 1 ? l : sel == 2 ? r : (l >> 1) + (r >> 1);
-    }
+    if (sel == 1) for (int i = 0; i < GTR_FRAMES; ++i) x[i] = io[2 * i];             // (guitar 5: the choice made once)
+    else if (sel == 2) for (int i = 0; i < GTR_FRAMES; ++i) x[i] = io[2 * i + 1];
+    else for (int i = 0; i < GTR_FRAMES; ++i) x[i] = (io[2 * i] >> 1) + (io[2 * i + 1] >> 1);
     // trim, low cut
-    for (int i = 0; i < GTR_FRAMES; ++i) x[i] = gain_apply(x[i], t->trim);
+    const Gain trim = t->trim;                          // (guitar 5: the set's words in locals, read once a block)
+    if (gain_unity(trim)) for (int i = 0; i < GTR_FRAMES; ++i) x[i] &= ~1;
+    else for (int i = 0; i < GTR_FRAMES; ++i) x[i] = gain_apply(x[i], trim);
     bq_block(&s->lowcut, x, GTR_FRAMES);
     // body: the voicing's biquads, or the learned FIR (dual MAC) and its biquads; blended with what came in
     const i32 body_mix = lv->body >= 100 ? 0x7fffffff : lv->body * 21474836;
@@ -231,14 +313,16 @@ static void gtr_block(GtrState* s, const GtrSet* t, const GtrLive* lv, i32* io) 
             for (int i = 0; i < GTR_FRAMES; ++i) { i32 tt = (x[i] >> 16) + ((x[i] >> 15) & 1); h[keep + i] = (i16)(tt > 32767 ? 32767 : tt); }
             h[keep + GTR_FRAMES] = h[keep + GTR_FRAMES + 1] = 0;
             fir_pairs(h, f->hr, f->taps, y, GTR_FRAMES);
-            for (int i = 0; i < GTR_FRAMES; ++i) y[i] = sshl(y[i], f->shift);
+            const int fsh = f->shift;
+            for (int i = 0; i < GTR_FRAMES; ++i) y[i] = sshl(y[i], fsh);
             for (int i = 0; i < keep; ++i) h[i] = h[i + GTR_FRAMES];
             for (int b = 0; b < f->n_bq && b < 4; ++b) bq_block(&s->fir_bq[b], y, GTR_FRAMES);
-            if (!f->unity) for (int i = 0; i < GTR_FRAMES; ++i) y[i] = gain_apply(y[i], f->gain);
+            if (!f->unity) { const Gain fg = f->gain; for (int i = 0; i < GTR_FRAMES; ++i) y[i] = gain_apply(y[i], fg); }
         } else {
             for (int i = 0; i < GTR_FRAMES; ++i) y[i] = x[i];
             for (int b = 0; b < t->n_body; ++b) bq_block(&s->body[b], y, GTR_FRAMES);
-            for (int i = 0; i < GTR_FRAMES; ++i) y[i] = sshl(mul31(y[i], t->body_gain_m), t->body_gain_e + 1);
+            const i32 bgm = t->body_gain_m; const int bge = t->body_gain_e + 1;
+            for (int i = 0; i < GTR_FRAMES; ++i) y[i] = sshl(mul31(y[i], bgm), bge);
         }
         for (int i = 0; i < GTR_FRAMES; ++i) x[i] = sadd(x[i], mul31(ssub(y[i], x[i]), body_mix));
     }
@@ -261,7 +345,8 @@ static void gtr_block(GtrState* s, const GtrSet* t, const GtrLive* lv, i32* io) 
             i32 g31 = sshl(g.m, g.e + 1);
             i32 gm1 = g31 - 0x7fffffff;
             i32 step = (gm1 - s->q_gm1) >> 4;
-            for (int i = 0; i < GTR_CTRL; ++i) { s->q_gm1 += step; x[c + i] = sadd(x[c + i], mul31(s->q_gm1, band[c + i])); }
+            i32 qg = s->q_gm1;
+            for (int i = 0; i < GTR_CTRL; ++i) { qg += step; x[c + i] = sadd(x[c + i], mul31(qg, band[c + i])); }
             s->q_gm1 = gm1;
         }
     }
@@ -322,69 +407,35 @@ static void gtr_block(GtrState* s, const GtrSet* t, const GtrLive* lv, i32* io) 
             const int* dl = side ? GTR_ER_R : GTR_ER_L;
             const int* gl = side ? GTR_ER_GR15 : GTR_ER_GL15;
             for (int k = 0; k < 6; ++k) {
-                const i32 g = gl[k];
+                const i16 g16 = (i16)gl[k];                    // the gains are under 2^15 (GTR_ER_GL15, GTR_ER_GR15)
                 u32 at = (s->room_w - (u32)dl[k]) & (GTR_ROOM_LEN - 1);
                 int i = 0;
                 while (i < GTR_FRAMES) {
                     int run = GTR_ROOM_LEN - (int)at; if (run > GTR_FRAMES - i) run = GTR_FRAMES - i;
                     const i32* src = s->room + at;
-                    for (int j = 0; j < run; ++j) acc[i + j] += (src[j] >> 16) * g;
+                    for (int j = 0; j < run; ++j) acc[i + j] += (i32)(i16)(src[j] >> 16) * g16;   // 16 x 16 bits: the same product
                     i += run; at = 0;
                 }
             }
         }
     }
-    for (int i = 0; i < GTR_FRAMES; ++i) {
-        i32 y = x[i], l = y, r = y;
-        if (space && mode == 1) {                        // wide
-            s->wide[s->wide_w & (GTR_WIDE_LEN - 1)] = aux_l[i];
-            i32 side = mul31(mul31(s->wide[(s->wide_w - 485u) & (GTR_WIDE_LEN - 1)], 1503238554), w31);
-            ++s->wide_w;
-            l = sadd(y, side); r = ssub(y, side);
-        } else if (space && mode == 2) {                 // double: two voices 3-5 cents apart
-            s->dbl[s->dbl_w & (GTR_DBL_LEN - 1)] = y;
-            s->lfo1 += 20453u; s->lfo2 += 26296u;
-            i32 d1 = (573 << 16) + mul31(sine_q31(s->lfo1), 57 << 16);
-            i32 d2 = (750 << 16) + mul31(sine_q31(s->lfo2), 71 << 16);
-            i32 vv[2]; i32 dd[2] = {d1, d2};
-            for (int k = 0; k < 2; ++k) {
-                u32 p = (s->dbl_w << 16) - (u32)dd[k];
-                u32 i0 = p >> 16, fr = p & 0xffffu;
-                i32 a = s->dbl[i0 & (GTR_DBL_LEN - 1)], b = s->dbl[(i0 + 1) & (GTR_DBL_LEN - 1)];
-                vv[k] = a + mul31(b - a, (i32)(fr << 15));
-            }
-            ++s->dbl_w;
-            s->dbl_lp1 = follow(s->dbl_lp1, vv[0], 1233756398);
-            s->dbl_lp2 = follow(s->dbl_lp2, vv[1], 1233756398);
-            i32 k7 = mul31(1503238554, w31);
-            i32 comp = GTR_DBL_COMP[space];
-            l = mul31(sadd(y, mul31(s->dbl_lp1, k7)), comp);
-            r = mul31(sadd(y, mul31(s->dbl_lp2, k7)), comp);
-        } else if (space && mode == 3) {                 // room: early reflections (their sums made above)
-            s->room[s->room_w & (GTR_ROOM_LEN - 1)] = y;
-            const i32 el = aux_l[i], er = aux_r[i];
-            ++s->room_w;
-            s->room_lpl = follow(s->room_lpl, sshl(el, 1), 1098457268);
-            s->room_lpr = follow(s->room_lpr, sshl(er, 1), 1098457268);
-            i32 k8 = mul31(1717986918, w31);
-            l = sadd(y, mul31(s->room_lpl, k8)); r = sadd(y, mul31(s->room_lpr, k8));
-        } else if (space && mode == 4) {                 // pair: neck left, lower bout right
-            l = aux_l[i]; r = aux_r[i];
+    const int m = space ? mode : 0;                     // guitar 5: one loop for each space mode and for a level of 0 dB
+    if (gain_unity(t->level)) {
+        switch (m) {
+        case 1: gtr_out<1, 1>(s, t->level, w31, space, io); break;
+        case 2: gtr_out<2, 1>(s, t->level, w31, space, io); break;
+        case 3: gtr_out<3, 1>(s, t->level, w31, space, io); break;
+        case 4: gtr_out<4, 1>(s, t->level, w31, space, io); break;
+        default: gtr_out<0, 1>(s, t->level, w31, space, io); break;
         }
-        l = gain_apply(l, t->level); r = gain_apply(r, t->level);
-        for (int k = 0; k < 2; ++k) {                    // ceiling: soft past -3 dBFS, never past -0.9 dBFS
-            i32 a = k ? r : l, m = a < 0 ? (a == (i32)0x80000000 ? 0x7fffffff : -a) : a;
-            const i32 knee = 1520301996;
-            if (m > knee) {
-                i32 n = sshl(mul31(m - knee, 1838300000), 2);
-                i32 n3 = mul31(mul31(n, n), n);
-                i32 soft = n - mul31(n3, 715827883);
-                m = knee + mul31(soft, 627181651);
-                a = a < 0 ? -m : m;
-            }
-            if (k) r = a; else l = a;
+    } else {
+        switch (m) {
+        case 1: gtr_out<1, 0>(s, t->level, w31, space, io); break;
+        case 2: gtr_out<2, 0>(s, t->level, w31, space, io); break;
+        case 3: gtr_out<3, 0>(s, t->level, w31, space, io); break;
+        case 4: gtr_out<4, 0>(s, t->level, w31, space, io); break;
+        default: gtr_out<0, 0>(s, t->level, w31, space, io); break;
         }
-        io[2 * i] = l; io[2 * i + 1] = r;
     }
 }
 

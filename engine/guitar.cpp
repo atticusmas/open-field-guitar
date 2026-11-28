@@ -37,7 +37,7 @@
 #define GTR_CAPTURE 0                                     // the test build captures the render's in and out (engine/test)
 #endif
 
-static const int VERSION = 3;
+static const int VERSION = 6;
 static const char* const LOG_FILE = "op1f/guitar.cpp";
 extern "C" const Op1fCard op1f_card_guitar OP1F_NAMED("op1f_card_guitar");
 
@@ -47,6 +47,12 @@ static inline u32 shown_slot() { return *(volatile u32*)0x11904704u; }          
 static inline u32 slot_engine(u32 s) { return s < 8 ? ((volatile u32*)0x11904714u)[s] : 0; }   // 14: TE's amp engine
 static inline volatile u32* knob_words(u32 s) { return (volatile u32*)(0x119035e0u + 32u * s); } // value << 16
 static const u32 ENGINE_AMP = 14, AMP_SCREEN = 25;
+// Slot s holds a sound of TE's amp engine. The only sounds whose knob words the pack writes (guitar 5): another
+// engine reads its own meanings into the same eight words, and the engine's values there can take it out of its range
+// (TE's cluster asserts on a note, `Cls.cpp:223 oscs <= kClsOscillatorCount`: guitar 2 to 4 wrote them into a slot the
+// engine list had just turned into a cluster sound, as the base keeps a slot's values when only its engine changes).
+// TE sets the word in the same load as the knob words, before the base tells the pack (seen in the emulator).
+static inline int amp_sound(u32 s) { return s < 8 && slot_engine(s) == ENGINE_AMP; }
 
 // ------------------------------------------------------------------------------------------------ the budget
 // What one render takes at most, declared (as a base stage declares its cost) and held to as the base holds a stage:
@@ -159,15 +165,19 @@ static Slot slots[8];                                     // the frame function'
 static u32 slots_dirty;                                   // bit n: slot n's member to be set
 static u32 slot_set_at[8];                                // the frame of slot n's last member set (one each 6 frames at most)
 static volatile u32 k_told;                               // bit n: the base told something of slot n (guitar_changed)
+static volatile unsigned char k_how[8];                   // what the base told of slot n last (OP1F_KEPT_*)
 static const char* const KEY = "guitar_engine";
 static int presets_said;                                  // lines said of presets loaded (at most 240 a start)
+static int switched_off;                                  // the budget switched the engine off until the next start
 
-// The engine's values of slot n into its knob words, and back.
-GTR_SMALL static void words_put(u32 n, const u32* k) { volatile u32* w = knob_words(n); for (int i = 0; i < 8; ++i) w[i] = (k[i] & 0x7fffu) << 16; }
+// The engine's values of slot n into its knob words, and back. Every write of the pack's into the knob words is held
+// to an amp sound here and in preset_apply and the page's turn_main (amp_sound).
+GTR_SMALL static void words_put(u32 n, const u32* k) { if (!amp_sound(n)) return; volatile u32* w = knob_words(n); for (int i = 0; i < 8; ++i) w[i] = (k[i] & 0x7fffu) << 16; }
 GTR_SMALL static void words_now(u32 n, u32* out) { volatile u32* w = knob_words(n); for (int i = 0; i < 8; ++i) out[i] = w[i]; }
 // After the page wrote slot n's knob words: the member takes them (only our own writes are taken: a load of TE's
 // rewrites the knob words before the base tells it, and is never taken for the engine's).
 GTR_SMALL static void k_take(u32 n) {
+    if (!amp_sound(n)) return;                            // another engine's words are never the engine's values
     volatile u32* w = knob_words(n);
     for (int i = 0; i < 8; ++i) slots[n].k[i] = (w[i] >> 16) & 0x7fffu;
     slots[n].has_k = 1;
@@ -178,6 +188,7 @@ GTR_SMALL static int preset_here(u32 n) { u32 w[8]; words_now(n, w); return pres
 // A preset onto slot n: its eight values (into the knob words, where the engine and the page read them, and into the
 // member) and its low cut and quack. TRIM, INPUT and LEVEL stay: they belong to the guitar and its cable.
 GTR_SMALL static void preset_apply(u32 n, int which) {
+    if (!amp_sound(n)) return;
     u32 w[8];
     preset_words(which, w);
     volatile u32* kw = knob_words(n);
@@ -201,6 +212,7 @@ GTR_SMALL static void slot_switch(u32 n, int on) {
     if (n >= 8) return;
     volatile u32* w = knob_words(n);
     if (on) {
+        if (!amp_sound(n)) return;                                           // only an amp sound is switched on
         for (int k = 0; k < 8; ++k) slots[n].te[k] = (w[k] >> 16) & 0x7fffu;   // TE's own values, to give back
         slots[n].has_te = 1;
         slots[n].on = 1;
@@ -225,36 +237,57 @@ GTR_SMALL static void slot_switch(u32 n, int on) {
 extern "C" void guitar_changed(unsigned where, unsigned which, unsigned how) OP1F_NAMED("guitar_changed");
 extern "C" void guitar_changed(unsigned where, unsigned which, unsigned how) {
     if (where != (unsigned)OP1F_KEEP_SYNTH || which > 7 || how == (unsigned)OP1F_KEPT_SAVED) return;
+    k_how[which] = (unsigned char)how;                    // the last word told, for the log line
     k_told = k_told | (1u << which);
 }
+GTR_SMALL static const char* told_text(u32 n) {
+    const u32 h = k_how[n];
+    return h == (u32)OP1F_KEPT_LOADED ? "a load" : h == (u32)OP1F_KEPT_ENGINE ? "the slot's engine changed"
+         : h == (u32)OP1F_KEPT_START ? "the start" : h == (u32)OP1F_KEPT_DROPPED ? "the start, its values let go" : "told";
+}
 
-// A sound's member read (r > 0: its text; else none): the engine on or off, and on, its values into the knob words.
-// TE has just put its own document's words there; the engine's are the member's `k`. A member of guitar 1 has none:
-// a sound whose words are one of the presets exactly (guitar 1's sound files) keeps them; any other (TE's words, as a
-// restart under guitar 1 left the owner's sound) gets butter, as switching on gives.
-GTR_SMALL static const char* slot_loaded(u32 n, int r, const char* text) {
-    if (r > 0) slot_parse(&slots[n], text); else slot_defaults(&slots[n]);
-    const char* how = "";
-    if (slots[n].on) {
-        if (slots[n].has_k) {
-            words_put(n, slots[n].k);
-            if (slots[n].p < 0) slots[n].p = preset_here(n);
-            how = "its values put back from its sound";
-        } else {
-            const int m = preset_here(n);
-            if (m >= 0) { slots[n].p = m; k_take(n); how = "the preset its knobs are"; }
-            else { preset_apply(n, 0); how = "no values of its own (guitar 1's): butter"; }
-        }
-        gtr_slots = gtr_slots | (1u << n);
+// Slot n plays the engine: its values into the knob words and the render takes the slot. Only for an amp sound whose
+// member says on (slot_loaded, slots_frame). TE has just put its own document's words there; the engine's are the
+// member's `k`. A member of guitar 1 has none: a sound whose words are one of the presets exactly (guitar 1's sound
+// files) keeps them; any other (TE's words, as a restart under guitar 1 left the owner's sound) gets butter, as
+// switching on gives.
+GTR_SMALL static const char* slot_claim(u32 n) {
+    const char* how;
+    if (slots[n].has_k) {
+        words_put(n, slots[n].k);
+        if (slots[n].p < 0) slots[n].p = preset_here(n);
+        how = "its values put back from its sound";
     } else {
-        gtr_slots = gtr_slots & ~(1u << n);
+        const int m = preset_here(n);
+        if (m >= 0) { slots[n].p = m; k_take(n); how = "the preset its knobs are"; }
+        else { preset_apply(n, 0); how = "no values of its own (guitar 1's): butter"; }
     }
+    gtr_slots = gtr_slots | (1u << n);
     ++fresh_count;
     return how;
 }
 
-static int keeps_said, foreign_said;
+// A sound's member read (r > 0: its text; else none), at a load, a change of the slot's engine or the start: the
+// engine plays the sound when the member says on and the sound is an amp sound. The base keeps a slot's values when
+// only its engine changes (the engine list), so a member that says on can stand on another engine's sound: then the
+// engine leaves the sound as it is (nothing written, the member kept as it is) and plays again if the slot turns back
+// into an amp sound (slots_frame).
+GTR_SMALL static const char* slot_loaded(u32 n, int r, const char* text) {
+    if (r > 0) slot_parse(&slots[n], text); else slot_defaults(&slots[n]);
+    gtr_slots = gtr_slots & ~(1u << n);
+    ++fresh_count;
+    if (!slots[n].on || !amp_sound(n) || switched_off) return "";
+    return slot_claim(n);
+}
+
+static int keeps_said, foreign_said, other_said;
 static u32 foreign_seen;                                  // bit n: slot n's knob words were seen other than the member's
+GTR_SMALL static void other_line(u32 n, const char* why, const char* text) {   // a member that says on, on no amp sound
+    if (other_said >= 24) return;
+    ++other_said;
+    op1f_log(3, LOG_FILE, 16, "guitar: synth %u holds a sound of TE's engine %u, not an amp sound (%s): the guitar engine leaves it as it is, nothing written into it; it plays again if the sound turns back into an amp sound (its sound's value: %s)",
+             n + 1, slot_engine(n), why, text);
+}
 GTR_SMALL static void slots_frame(u32 frame) {
     static char text[GTR_TEXT_ROOM];
     const u32 told = k_told;
@@ -264,16 +297,31 @@ GTR_SMALL static void slots_frame(u32 frame) {
             if (r == OP1F_NOT_NOW) continue;                                   // asked again at the next frame
             k_told = k_told & ~(1u << n);
             slots_dirty &= ~(1u << n);                                         // what was to be set was the sound before
-            const int was = slots[n].on;
+            const int was = (gtr_slots >> n) & 1;
             const char* how = slot_loaded(n, r, text);
+            const int now = (gtr_slots >> n) & 1;
             foreign_seen &= ~(1u << n);
-            if (was != slots[n].on || slots[n].on)
-                op1f_log(3, LOG_FILE, 2, "guitar: synth %u %s (its sound's value: %s)%s%s", n + 1, slots[n].on ? "plays the guitar engine" : "plays TE's amp engine",
-                         r > 0 ? text : "none", slots[n].on ? "; " : "", how);
+            if (slots[n].on && !now && !switched_off) other_line(n, told_text(n), text);
+            else if (was || now)
+                op1f_log(3, LOG_FILE, 2, "guitar: synth %u %s (its sound's value: %s)%s%s", n + 1, now ? "plays the guitar engine" : amp_sound(n) ? "plays TE's amp engine" : "holds another engine's sound",
+                         r > 0 ? text : "none", now ? "; " : "", how);
+        }
+        // between the base's words: the engine plays a slot only while its sound is an amp sound (TE sets a slot's
+        // engine in the same load as its knob words, before the base tells; this holds a later change too)
+        if (!((k_told >> n) & 1)) {
+            const int want = slots[n].on && amp_sound(n) && !switched_off, has = (gtr_slots >> n) & 1;
+            if (has && !want) {
+                gtr_slots = gtr_slots & ~(1u << n);
+                ++fresh_count;
+                if (slots[n].on) { slot_text(&slots[n], text); other_line(n, "its engine changed", text); }
+            } else if (want && !has) {
+                const char* how = slot_claim(n);
+                if (other_said < 24) { ++other_said; op1f_log(3, LOG_FILE, 17, "guitar: synth %u is an amp sound again: it plays the guitar engine; %s", n + 1, how); }
+            }
         }
         // the knob words of a slot that plays the engine are the member's but while the page writes them: a change of
         // anyone else's is said once (the next load or start puts the member's back)
-        if (slots[n].on && slots[n].has_k && !((k_told >> n) & 1) && !((foreign_seen >> n) & 1) && slot_engine(n) == ENGINE_AMP) {
+        if (((gtr_slots >> n) & 1) && slots[n].has_k && !((k_told >> n) & 1) && !((foreign_seen >> n) & 1) && amp_sound(n)) {
             volatile u32* w = knob_words(n);
             int i = 0;
             while (i < 8 && ((w[i] >> 16) & 0x7fffu) == slots[n].k[i]) ++i;
@@ -375,7 +423,7 @@ static int frames_seen, memory_said, off_said;
 static u32 last_ms, last_calls, last_over, over_window_ms, said_slots = 0xffffffffu, played_slot = 0xffffffffu;
 static u32 said_on, said_off;
 static GtrValues designed; static int designed_ok; static u32 designed_slot = 0xffffffffu, designed_fresh;
-static int switched_off, learned_read;
+static int learned_read;
 static int disk_was;
 static int hint_state = -1, hint_misses;                  // the GUITAR pill on TE's amp page: shown (1), hidden (0), unknown
 static u32 hint_tried;
@@ -413,7 +461,7 @@ extern "C" void guitar_frame(const Op1fFrame* f) {
     disk_was = f->disk;
     if (!mem) { page_frame(f); return; }
     // T1 on TE's amp page: the sound to the engine; on our page (the page notes it): back to TE's
-    if (i_t1_on != said_on) { said_on = i_t1_on; const u32 n = shown_slot(); if (n < 8 && !switched_off) { slot_switch(n, 1); op1f_log(3, LOG_FILE, 7, "guitar: synth %u plays the guitar engine (preset butter; TE's own values kept for te amp)", n + 1); } }
+    if (i_t1_on != said_on) { said_on = i_t1_on; const u32 n = shown_slot(); if (n < 8 && !switched_off && amp_sound(n)) { slot_switch(n, 1); op1f_log(3, LOG_FILE, 7, "guitar: synth %u plays the guitar engine (preset butter; TE's own values kept for te amp)", n + 1); } }
     if (i_t1_off != said_off) { said_off = i_t1_off; const u32 n = shown_slot(); if (n < 8 && ((gtr_slots >> n) & 1)) { slot_switch(n, 0); te_said(n, "T1"); } }
     // the sounds' values: what the base told, and the members to set
     slots_frame((u32)frames_seen);

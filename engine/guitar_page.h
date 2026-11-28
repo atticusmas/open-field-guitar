@@ -157,6 +157,7 @@ GP_SMALL static int shown_word(u32 n, int i) {                              // k
 GP_SMALL static int clamp_add(int v, int d, int lo, int hi) { v += d; return v < lo ? lo : v > hi ? hi : v; }
 
 GP_SMALL static void turn_main(u32 n, int j, int steps) {
+    if (!amp_sound(n)) return;                                     // only an amp sound's knob words (guitar 5)
     volatile u32* w = knob_words(n);
     if (j < 4) { w[j] = w100(clamp_add(v100(w[j]), steps, 0, 100)); k_take(n); return; }
     const int i = j;                                               // shift: word 4 + knob

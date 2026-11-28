@@ -22,7 +22,7 @@ op1f_card_guitar_level:
 .global op1f_card_guitar
 .type op1f_card_guitar, STT_OBJECT
 op1f_card_guitar:
-    .long 0x44524143, 64, 7, 3
+    .long 0x44524143, 64, 7, 6
     .ascii "guitar"
     .fill 10, 1, 0
     .long guitar_frame

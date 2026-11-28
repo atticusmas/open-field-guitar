@@ -1,7 +1,7 @@
 {
  "about": "guitar 2: an acoustic guitar engine on TE's amp engine's path: the pickup on the line input made to sound mic'd (body with 8 voicings and 4 learned slots, quack, tone and air, squeeze, warm, space: mono, wide, double, room, pair). On an amp sound, T1 on TE's amp page (the GUITAR pill this pack adds there, bottom left) switches the sound to the engine with the preset butter; its page stands in for TE's amp page; T1 on it shows the second page (trim, input, low cut, quack, level, tuner, the twelve presets on the orange knob; the last entry, te amp, gives the sound back to TE's amp with TE's own values). The engine's eight values, the switch and the second page go with the sound (the member guitar_engine: kept through a restart and in a saved preset, put back into the knob words at every load, as TE keeps only its own). NO INPUT shows while the input is silent. Learned bodies: user/pf/guitar/mine1.gir..mine4.gir. One place (G1, 0x8d504b78, in TE's AMP path); takes the same place as the pack guitar route: have one of the two.",
  "name": "guitar",
- "version": 3,
+ "version": 6,
  "interface": 1,
  "build": "guitar",
  "sources": [
